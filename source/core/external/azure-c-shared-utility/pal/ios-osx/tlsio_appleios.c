@@ -377,39 +377,35 @@ static int tlsio_appleios_close_async(CONCRETE_IO_HANDLE tls_io, ON_IO_CLOSE_COM
     }
     else
     {
-        if (on_io_close_complete == NULL)
+        TLS_IO_INSTANCE* tls_io_instance = (TLS_IO_INSTANCE*)tls_io;
+
+        if (tls_io_instance->tlsio_state != TLSIO_STATE_OPEN &&
+            tls_io_instance->tlsio_state != TLSIO_STATE_ERROR)
         {
-            /* Codes_SRS_TLSIO_30_055: [ If the on_io_close_complete parameter is NULL, tlsio_appleios_close_async shall log an error and return FAILURE. ]*/
-            LogError("NULL on_io_close_complete");
-            result = __FAILURE__;
+            /* Codes_SRS_TLSIO_30_053: [ If the adapter is in any state other than TLSIO_STATE_EXT_OPEN or TLSIO_STATE_EXT_ERROR then tlsio_close_async shall log that tlsio_close_async has been called and then continue normally. ]*/
+            // LogInfo rather than LogError because this is an unusual but not erroneous situation
+            LogInfo("tlsio_appleios_close has been called when in neither TLSIO_STATE_OPEN nor TLSIO_STATE_ERROR.");
         }
-        else
+
+        if (is_an_opening_state(tls_io_instance->tlsio_state))
         {
-            TLS_IO_INSTANCE* tls_io_instance = (TLS_IO_INSTANCE*)tls_io;
+            /* Codes_SRS_TLSIO_30_057: [ On success, if the adapter is in TLSIO_STATE_EXT_OPENING, it shall call on_io_open_complete with the on_io_open_complete_context supplied in tlsio_open_async and IO_OPEN_CANCELLED. This callback shall be made before changing the internal state of the adapter. ]*/
 
-            if (tls_io_instance->tlsio_state != TLSIO_STATE_OPEN &&
-                tls_io_instance->tlsio_state != TLSIO_STATE_ERROR)
-            {
-                /* Codes_SRS_TLSIO_30_053: [ If the adapter is in any state other than TLSIO_STATE_EXT_OPEN or TLSIO_STATE_EXT_ERROR then tlsio_close_async shall log that tlsio_close_async has been called and then continue normally. ]*/
-                // LogInfo rather than LogError because this is an unusual but not erroneous situation
-                LogInfo("tlsio_appleios_close has been called when in neither TLSIO_STATE_OPEN nor TLSIO_STATE_ERROR.");
-            }
-
-            if (is_an_opening_state(tls_io_instance->tlsio_state))
-            {
-                /* Codes_SRS_TLSIO_30_057: [ On success, if the adapter is in TLSIO_STATE_EXT_OPENING, it shall call on_io_open_complete with the on_io_open_complete_context supplied in tlsio_open_async and IO_OPEN_CANCELLED. This callback shall be made before changing the internal state of the adapter. ]*/
-
-                IO_OPEN_RESULT_DETAILED error_result = { IO_OPEN_CANCELLED, __FAILURE__ };
-                tls_io_instance->on_open_complete(tls_io_instance->on_open_complete_context, error_result);
-            }
-            // This adapter does not support asynchronous closing
-            /* Codes_SRS_TLSIO_30_056: [ On success the adapter shall enter TLSIO_STATE_EX_CLOSING. ]*/
-            /* Codes_SRS_TLSIO_30_051: [ On success, if the underlying TLS does not support asynchronous closing, then the adapter shall enter TLSIO_STATE_EX_CLOSED immediately after entering TLSIO_STATE_EX_CLOSING. ]*/
-            /* Codes_SRS_TLSIO_30_052: [ On success tlsio_close shall return 0. ]*/
-            internal_close(tls_io_instance);
+            IO_OPEN_RESULT_DETAILED error_result = { IO_OPEN_CANCELLED, __FAILURE__ };
+            tls_io_instance->on_open_complete(tls_io_instance->on_open_complete_context, error_result);
+        }
+        // This adapter does not support asynchronous closing
+        /* Codes_SRS_TLSIO_30_056: [ On success the adapter shall enter TLSIO_STATE_EX_CLOSING. ]*/
+        /* Codes_SRS_TLSIO_30_051: [ On success, if the underlying TLS does not support asynchronous closing, then the adapter shall enter TLSIO_STATE_EX_CLOSED immediately after entering TLSIO_STATE_EX_CLOSING. ]*/
+        /* Codes_SRS_TLSIO_30_052: [ On success tlsio_close shall return 0. ]*/
+        internal_close(tls_io_instance);
+        // on_io_close_complete is optional, as in the other tlsio adapters: uws_client passes NULL when it
+        // closes the IO after an error, and the pending sends must still be cancelled in that case.
+        if (on_io_close_complete != NULL)
+        {
             on_io_close_complete(callback_context);
-            result = 0;
         }
+        result = 0;
     }
     /* Codes_SRS_TLSIO_30_054: [ On failure, the adapter shall not call on_io_close_complete. ]*/
 
@@ -518,27 +514,32 @@ static void dowork_send(TLS_IO_INSTANCE* tls_io_instance)
         PENDING_TRANSMISSION* pending_message = (PENDING_TRANSMISSION*)singlylinkedlist_item_get_value(first_pending_io);
         uint8_t* buffer = ((uint8_t*)pending_message->bytes) + pending_message->size - pending_message->unsent_size;
 
+        // Entering the error state may close this instance from the on_io_error callback, which frees
+        // pending_message and releases sockWrite, so neither may be used after an error is reported.
         CFStreamStatus send_status = CFWriteStreamGetStatus(tls_io_instance->sockWrite);
         if (kCFStreamStatusAtEnd == send_status)
         {
             LogError("Send stream can't be written to (AtEnd state).");
             CFErrorRef streamError = CFWriteStreamCopyError(tls_io_instance->sockWrite);
             LogAndReleaseCFError(streamError);
-            enter_tlsio_error_state(tls_io_instance);
+            process_and_destroy_head_message(tls_io_instance, IO_SEND_ERROR);
+            return;
         }
         else if (kCFStreamStatusError == send_status)
         {
             LogError("Send stream is in error state.");
             CFErrorRef streamError = CFWriteStreamCopyError(tls_io_instance->sockWrite);
             LogAndReleaseCFError(streamError);
-            enter_tlsio_error_state(tls_io_instance);
+            process_and_destroy_head_message(tls_io_instance, IO_SEND_ERROR);
+            return;
         }
         else if (kCFStreamStatusClosed == send_status)
         {
             LogError("Send stream is closed.");
             CFErrorRef streamError = CFWriteStreamCopyError(tls_io_instance->sockWrite);
             LogAndReleaseCFError(streamError);
-            enter_tlsio_error_state(tls_io_instance);
+            process_and_destroy_head_message(tls_io_instance, IO_SEND_ERROR);
+            return;
         }
 
         // Check to see if the socket will not block
